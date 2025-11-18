@@ -1,0 +1,49 @@
+多模态调用概览
+================
+
+核心模块
+--------
+- 脚本：`qwen_batch_extract.py` 负责批量处理票据/票务图像并调用 DashScope 多模态接口。
+- 依赖：`dashscope` SDK（导入 `MultiModalConversation`）用于与服务端交互；`Pillow` 用于图像缩放；线程池与自定义限速器保障并发执行。
+
+模型与鉴权
+----------
+- 默认模型：`QWEN_VL_MODEL` 环境变量，缺省值 `qwen3-vl-flash`（可通过 `--model` 参数覆盖）。
+- API Key：优先读取命令行 `--api-key`；否则使用环境变量 `DASHSCOPE_API_KEY`，并写入 `dashscope.api_key`。
+- 请求由 SDK 发送至 DashScope 公共端点（默认 `https://dashscope.aliyuncs.com`，无需手动配置）。
+
+请求载荷
+--------
+- 消息结构：`system` 角色提示模型执行票据/票务质量审查与结构化提取；`user` 角色同时携带 `file://` 指向的本地图像与完整中文提示词。
+- 提示词要求两阶段输出，覆盖字段 `invoice_date/invoice_number/issuer_name/receiver_name/costs/total_amount/currency/logistics` 等，缺失字段需返回 `null` 或 `0`。
+- 合格输入明确包含停车票、登机牌、港口/园区放行条、活动门票等票务凭证；只有当图像完全不属于票据/票务时才返回 `NOT_A_DOCUMENT`。
+- 图像处理：若最长边超出 `QWEN_IMG_MAX_SIDE`（默认 2000），先缩放后写入 `.qwen_tmp/` 临时目录再上传。
+
+运行参数
+--------
+- 批处理：`--limit` 控制处理图像数，`--out` 指定结果文件（`.xlsx` 或 JSONL），`--out-timestamp` 生成带时间戳的 Excel。
+- 并发控制：`--workers` 设置线程数（默认 8），`--qps` 或环境变量 `QWEN_QPS`（默认 3.0）限制全局请求速率。
+- 稳定性：`--retries`、`--backoff`、`--backoff-max`（或对应环境变量）实现指数退避；对 429 与 5xx 自动重试。
+
+输出与日志
+----------
+- Excel 模式：将结果缓存在内存映射后按文件顺序写入 `Sheet1`（列：`file` 与模型返回 JSON 文本）。
+- JSONL 模式：实时写入 `{file: ..., ...}` 结构；错误会保存为 JSON 对象。
+- 日志：每次完成调用后打印 `[已处理/总数] 文件名 -> ok:X fail:Y`，方便追踪进度与失败原因。
+
+HTTP API 服务
+-------------
+- 依赖安装：在虚拟环境内执行 `pip install fastapi uvicorn[standard] dashscope pillow openpyxl`，即可同时满足 CLI 与 API 的运行需求（测试可选装 `pytest`）。
+- 环境变量：`DASHSCOPE_API_KEY`（DashScope 凭证）、`TICKET_API_KEY`（HTTP 访问密钥）、`MIN_IMAGE_BYTES`（默认 0.1MB，低于阈值拒绝）、`MAX_IMAGE_BYTES`（默认 8MB，超限拒绝）、`QWEN_QPS/QWEN_RETRIES/QWEN_BACKOFF*`（沿用 CLI 的限流/重试配置）。
+- 启动示例：`uvicorn ticket_api_server:app --host 0.0.0.0 --port 8080`，服务启动失败会明确提示缺失的环境变量。
+- 调用示例：
+  ```
+  curl -X POST http://localhost:8080/api/v1/tickets/recognize \
+    -H "X-API-Key: $TICKET_API_KEY" \
+    -F "file=@1.jpg" \
+    -F "request_id=req-123"
+  ```
+-  响应包含 `status`、`invoice`、`raw_response`、`errors`、`duration_ms` 等字段，质量不达标会返回 422（`status=rejected`），DashScope 异常映射为 502（`status=failed`）。合法票务凭证不会被 `NOT_A_DOCUMENT` 拒绝，缺失字段以 `null`/`0` 保持结构化输出。
+- 体积校验：API 会在读取后执行最小/最大体积限制（默认 0.1MB–8MB），不足下限返回 400 `payload_too_small`，避免识别模糊缩略图。
+- 健康检查：`GET /api/health` 返回 `{"status":"ok","dashscope":"reachable"}` 或 `{"status":"degraded","dashscope":"unreachable"}`，用于负载均衡摘除实例。
+- 兼容性：CLI (`qwen_batch_extract.py`) 与 API 共享 `TicketRecognizer` 逻辑，批量处理流程、输出格式与限流策略保持不变，可继续在服务器内批处理历史图片。
